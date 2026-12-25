@@ -307,11 +307,15 @@ async function recordSuccessfulPurchase(transactionData, flutterwaveData) {
   const walletRef = firebaseDb.collection('tutorWallets').doc(tutorId || 'unknown-tutor');
   const enrollmentRef = firebaseDb.collection('enrollments').doc(`${studentId}_${tutorialId}`);
 
-  await firebaseDb.runTransaction(async (transaction) => {
-    const [walletDoc, currentCourseDoc] = await Promise.all([
+  const transactionResult = await firebaseDb.runTransaction(async (transaction) => {
+    const [walletDoc, currentCourseDoc, purchaseDoc] = await Promise.all([
       transaction.get(walletRef),
       transaction.get(courseRef),
+      transaction.get(purchaseDocRef),
     ]);
+    if (purchaseDoc.exists) {
+      return { alreadyProcessed: true };
+    }
     if (currentCourseDoc.exists && currentCourseDoc.data().deletionStatus === 'deleting') {
       throw new Error('The tutorial is being deleted; purchase finalization must be retried.');
     }
@@ -380,9 +384,10 @@ async function recordSuccessfulPurchase(transactionData, flutterwaveData) {
       },
       { merge: true }
     );
+    return { alreadyProcessed: false };
   });
 
-  return { alreadyProcessed: false, purchaseId: purchaseDocRef.id };
+  return { alreadyProcessed: transactionResult?.alreadyProcessed === true, purchaseId: purchaseDocRef.id };
 }
 
 async function finalizeTransactionByReference(txRef, userId) {
@@ -417,7 +422,7 @@ async function finalizeTransactionByReference(txRef, userId) {
     throw new Error('The transaction reference does not match the payment record.');
   }
 
-  if (!txAmount || verifiedAmount !== txAmount) {
+  if (!flutterwaveData || !txAmount || verifiedAmount !== txAmount) {
     throw new Error('The transaction amount does not match the expected amount.');
   }
 
@@ -425,12 +430,15 @@ async function finalizeTransactionByReference(txRef, userId) {
     throw new Error('The transaction currency does not match the expected currency.');
   }
 
-  if (String(flutterwaveData.status || '').toLowerCase() !== 'successful') {
+  const providerStatus = String(flutterwaveData.status || '').toLowerCase();
+  if (providerStatus !== 'successful') {
     await transactionDocRef.set({
-      status: 'failed',
+      status: ['failed', 'cancelled', 'canceled'].includes(providerStatus) ? 'failed' : 'pending',
       updatedAt: FieldValue.serverTimestamp(),
     }, { merge: true });
-    throw new Error('The payment is not complete yet.');
+    throw new Error(providerStatus === 'pending' || providerStatus === 'processing'
+      ? 'The payment is still pending confirmation.'
+      : 'The payment was not completed.');
   }
 
   const result = await recordSuccessfulPurchase(transactionData, flutterwaveData);
@@ -1656,52 +1664,6 @@ app.get('/api/wallet/withdrawals/:id', authenticateFirebaseUser, requireTutorAcc
   }
 
   return res.json({ ok: true, withdrawal: { id: docSnap.id, ...docSnap.data() } });
-});
-
-app.post('/api/payments/webhook', async (req, res) => {
-  const signature = req.get('verif-hash') || req.get('x-flw-signature') || '';
-  const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
-
-  try {
-    if (!signature) {
-      return res.status(401).json({ error: 'Missing Flutterwave webhook signature.' });
-    }
-
-    const isValidSignature = await verifyFlutterwaveChecksum(rawBody, signature);
-    if (!isValidSignature) {
-      return res.status(401).json({ error: 'Invalid Flutterwave webhook signature.' });
-    }
-
-    const payload = JSON.parse(rawBody.toString('utf8') || '{}');
-    const eventPayload = payload?.data || payload;
-    const txRef = String(eventPayload?.tx_ref || payload?.txRef || '').trim();
-    const txStatus = String(eventPayload?.status || payload?.status || '').toLowerCase();
-
-    if (!txRef) {
-      return res.status(400).json({ error: 'Missing Flutterwave transaction reference.' });
-    }
-
-    const transactionDocRef = getTransactionDocRef(txRef);
-    const transactionDoc = await transactionDocRef.get();
-    if (!transactionDoc.exists) {
-      return res.status(202).json({ ok: true, ignored: true, message: 'Unknown transaction accepted for audit.' });
-    }
-
-    const transactionData = transactionDoc.data();
-    if (txStatus === 'successful' && transactionData.status !== 'successful') {
-      await finalizeTransactionByReference(txRef, transactionData.studentId);
-    } else if (txStatus === 'failed' || txStatus === 'cancelled') {
-      await transactionDocRef.set({
-        status: txStatus === 'cancelled' ? 'cancelled' : 'failed',
-        updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-    }
-
-    return res.status(200).json({ ok: true, processed: true, txRef });
-  } catch (error) {
-    console.error('Flutterwave webhook processing failed:', error);
-    return res.status(500).json({ error: 'Webhook processing failed.' });
-  }
 });
 
 app.post(
