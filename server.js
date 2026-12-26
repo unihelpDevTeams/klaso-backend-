@@ -158,6 +158,12 @@ async function verifyFlutterwaveChecksum(rawBody, headerSignature) {
     return !headerSignature && !secretHash;
   }
 
+  // Flutterwave sends `verif-hash` as the raw secret hash, not an HMAC.
+  if (String(headerSignature).trim() === String(secretHash).trim()) {
+    return true;
+  }
+
+  // Fallback: accept a valid HMAC-SHA256 signature when provided.
   const expectedHash = crypto
     .createHmac('sha256', secretHash)
     .update(rawBody)
@@ -994,52 +1000,6 @@ app.get('/api/payments/verify', authenticateFirebaseUser, async (req, res) => {
       error: error.message || 'Unable to verify payment.',
       verified: false,
     });
-  }
-});
-
-app.post('/api/payments/webhook', async (req, res) => {
-  const signature = req.get('verif-hash') || req.get('x-flw-signature') || '';
-  const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(JSON.stringify(req.body || {}));
-
-  try {
-    if (!signature) {
-      return res.status(401).json({ error: 'Missing Flutterwave webhook signature.' });
-    }
-
-    const isValidSignature = await verifyFlutterwaveChecksum(rawBody, signature);
-    if (!isValidSignature) {
-      return res.status(401).json({ error: 'Invalid Flutterwave webhook signature.' });
-    }
-
-    const payload = JSON.parse(rawBody.toString('utf8') || '{}');
-    const eventPayload = payload?.data || payload;
-    const txRef = String(eventPayload?.tx_ref || payload?.txRef || '').trim();
-    const txStatus = String(eventPayload?.status || payload?.status || '').toLowerCase();
-
-    if (!txRef) {
-      return res.status(400).json({ error: 'Missing Flutterwave transaction reference.' });
-    }
-
-    const transactionDocRef = getTransactionDocRef(txRef);
-    const transactionDoc = await transactionDocRef.get();
-    if (!transactionDoc.exists) {
-      return res.status(202).json({ ok: true, ignored: true, message: 'Unknown transaction accepted for audit.' });
-    }
-
-    const transactionData = transactionDoc.data();
-    if (txStatus === 'successful' && transactionData.status !== 'successful') {
-      await finalizeTransactionByReference(txRef, transactionData.studentId);
-    } else if (txStatus === 'failed' || txStatus === 'cancelled') {
-      await transactionDocRef.set({
-        status: txStatus === 'cancelled' ? 'cancelled' : 'failed',
-        updatedAt: FieldValue.serverTimestamp(),
-      }, { merge: true });
-    }
-
-    return res.status(200).json({ ok: true, processed: true, txRef });
-  } catch (error) {
-    console.error('Flutterwave webhook processing failed:', error);
-    return res.status(500).json({ error: 'Webhook processing failed.' });
   }
 });
 
